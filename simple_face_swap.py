@@ -1,0 +1,259 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+简化的AI视频换脸工具 - 严格按照Vmodel官方API步骤
+"""
+
+import requests
+import time
+import json
+import os
+from typing import Optional
+
+
+class SimpleFaceSwap:
+    """简化的Vmodel视频换脸客户端"""
+    
+    def __init__(self, api_token: str):
+        self.api_token = api_token
+        self.base_url = "https://api.vmodel.ai/api"
+        self.headers = {
+            "Authorization": f"Bearer {api_token}",
+            "Content-Type": "application/json"
+        }
+        # 视频换脸模型版本ID
+        self.video_swap_version = "537e83f7ed84751dc56aa80fb2391b07696c85a49967c72c64f002a0ca2bb224"
+    
+    def check_credits(self) -> dict:
+        """步骤1: 检查账户余额"""
+        print("📊 检查账户余额...")
+        url = f"{self.base_url}/users/v1/account/credits/left"
+        
+        try:
+            response = requests.post(url, headers=self.headers, json={})
+            response.raise_for_status()
+            result = response.json()
+            print(f"✅ 余额检查完成")
+            return result
+        except Exception as e:
+            print(f"❌ 检查余额失败: {e}")
+            return {}
+    
+    def upload_file(self, file_path: str) -> Optional[str]:
+        """上传文件到Vmodel服务器获取URL"""
+        print(f"📤 上传文件: {os.path.basename(file_path)}")
+        
+        if not os.path.exists(file_path):
+            print(f"❌ 文件不存在: {file_path}")
+            return None
+        
+        url = f"{self.base_url}/files/v1/upload"
+        
+        try:
+            with open(file_path, 'rb') as f:
+                files = {'file': (os.path.basename(file_path), f, 'application/octet-stream')}
+                headers = {"Authorization": f"Bearer {self.api_token}"}
+                
+                response = requests.post(url, headers=headers, files=files)
+                response.raise_for_status()
+                
+                result = response.json()
+                if result.get("code") == 200:
+                    file_url = result["result"]["url"]
+                    print(f"✅ 文件上传成功: {file_url}")
+                    return file_url
+                else:
+                    print(f"❌ 文件上传失败: {result.get('message', '未知错误')}")
+                    return None
+                    
+        except Exception as e:
+            print(f"❌ 上传文件时出错: {e}")
+            return None
+    
+    def create_task(self, image_path: str, video_path: str) -> Optional[str]:
+        """步骤2: 创建换脸任务（使用上传后的URL）"""
+        print("🚀 创建换脸任务...")
+        
+        # 先上传文件获取URL
+        print("📤 上传图片文件...")
+        image_url = self.upload_file(image_path)
+        if not image_url:
+            return None
+        
+        print("📤 上传视频文件...")
+        video_url = self.upload_file(video_path)
+        if not video_url:
+            return None
+        
+        # 使用URL创建任务（按照官方curl格式）
+        url = f"{self.base_url}/tasks/v1/create"
+        payload = {
+            "version": self.video_swap_version,
+            "input": {
+                "target": image_url,
+                "source": video_url,
+                "disable_safety_checker": True
+            }
+        }
+        
+        try:
+            response = requests.post(url, headers=self.headers, json=payload)
+            response.raise_for_status()
+            
+            result = response.json()
+            if result.get("code") == 200:
+                task_id = result["result"]["task_id"]
+                task_cost = result["result"].get("task_cost", 0)
+                print(f"✅ 任务创建成功! ID: {task_id}, 消耗: {task_cost} 积分")
+                return task_id
+            else:
+                print(f"❌ 任务创建失败: {result.get('message', '未知错误')}")
+                return None
+                
+        except Exception as e:
+            print(f"❌ 创建任务时出错: {e}")
+            return None
+    
+    def get_task_result(self, task_id: str) -> Optional[dict]:
+        """步骤3: 获取任务结果"""
+        print("⏳ 获取任务结果...")
+        url = f"{self.base_url}/tasks/v1/get/{task_id}"
+        
+        try:
+            response = requests.get(url, headers=self.headers)
+            response.raise_for_status()
+            
+            result = response.json()
+            if result.get("code") == 200:
+                task_data = result["result"]
+                status = task_data.get("status")
+                
+                print(f"📊 任务状态: {status}")
+                
+                if status == "succeeded":
+                    print("✅ 任务完成成功!")
+                    return task_data
+                elif status == "failed":
+                    error = task_data.get("error", "未知错误")
+                    print(f"❌ 任务失败: {error}")
+                    return None
+                elif status in ["starting", "processing"]:
+                    # 显示进度
+                    predict_time = task_data.get("predict_time", 0)
+                    total_time = task_data.get("total_time", 0)
+                    if total_time > 0:
+                        progress = (predict_time / total_time) * 100
+                        print(f"📈 处理进度: {progress:.1f}%")
+                    return None  # 继续等待
+                else:
+                    print(f"⏸️  任务状态: {status}")
+                    return None
+            else:
+                print(f"❌ 获取任务状态失败: {result.get('message', '未知错误')}")
+                return None
+                
+        except Exception as e:
+            print(f"❌ 获取任务结果时出错: {e}")
+            return None
+    
+    def wait_for_completion(self, task_id: str, max_wait: int = 600) -> Optional[dict]:
+        """等待任务完成"""
+        print("⏰ 等待任务完成...")
+        start_time = time.time()
+        
+        while time.time() - start_time < max_wait:
+            result = self.get_task_result(task_id)
+            
+            if result is not None:
+                return result
+            
+            print("⏳ 等待中...")
+            time.sleep(10)  # 等待10秒后再次检查
+        
+        print("⏰ 等待超时")
+        return None
+    
+    def download_result(self, url: str, filename: str) -> bool:
+        """下载结果文件"""
+        print(f"📥 下载结果: {filename}")
+        
+        try:
+            response = requests.get(url, headers=self.headers, stream=True)
+            response.raise_for_status()
+            
+            with open(filename, 'wb') as f:
+                for chunk in response.iter_content(chunk_size=8192):
+                    f.write(chunk)
+            
+            print(f"✅ 下载完成: {filename}")
+            return True
+            
+        except Exception as e:
+            print(f"❌ 下载失败: {e}")
+            return False
+    
+    def face_swap(self, image_path: str, video_path: str, output_file: str = "result.mp4") -> bool:
+        """完整的换脸流程"""
+        print("🎬 开始AI视频换脸")
+        print("=" * 50)
+        
+        # 步骤1: 检查余额
+        credits = self.check_credits()
+        if credits:
+            print(f"💰 账户信息: {json.dumps(credits, indent=2, ensure_ascii=False)}")
+        
+        # 步骤2: 创建任务（先上传文件，再用URL创建任务）
+        task_id = self.create_task(image_path, video_path)
+        if not task_id:
+            return False
+        
+        # 步骤3: 等待完成并获取结果
+        result = self.wait_for_completion(task_id)
+        if not result:
+            return False
+        
+        # 步骤4: 下载结果
+        output_urls = result.get("output", [])
+        if not output_urls:
+            print("❌ 没有找到输出结果")
+            return False
+        
+        success = self.download_result(output_urls[0], output_file)
+        if success:
+            print("🎉 换脸成功完成!")
+            print(f"📁 结果文件: {os.path.abspath(output_file)}")
+            return True
+        else:
+            print("❌ 下载结果失败")
+            return False
+
+
+def main():
+    """主函数"""
+    # API Token
+    API_TOKEN = "fWDvtDqMBO1AZ-9CkKzrNFcpPV5hr_bJYlV4ZYBL5cbD01VYds9NJ7jjPm7O7T_f6z7FYpD3oIGCw5TnaJghrQ=="
+    
+    # 文件路径
+    current_dir = os.path.dirname(os.path.abspath(__file__))
+    test_dir = os.path.join(current_dir, "test")
+    image_path = os.path.join(test_dir, "1.png")
+    video_path = os.path.join(test_dir, "数字人.mp4")
+    output_file = "face_swap_result.mp4"
+    
+    print(f"📁 图片: {image_path}")
+    print(f"🎥 视频: {video_path}")
+    print(f"💾 输出: {output_file}")
+    print()
+    
+    # 创建客户端并执行换脸
+    client = SimpleFaceSwap(API_TOKEN)
+    success = client.face_swap(image_path, video_path, output_file)
+    
+    if success:
+        print("\n🎊 任务完成!")
+    else:
+        print("\n💥 任务失败!")
+
+
+if __name__ == "__main__":
+    main()
